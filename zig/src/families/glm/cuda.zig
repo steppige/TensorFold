@@ -87,6 +87,7 @@ test {
     _ = @import("cuda_ranks_roce_test.zig");
     _ = @import("cuda_index_share.zig");
     _ = @import("cuda_env.zig");
+    _ = @import("cuda_dsa_settings_test.zig");
     _ = @import("cuda_taps_tp_test.zig");
     _ = @import("cuda_pdl.zig");
     _ = @import("cuda_resolve_test.zig");
