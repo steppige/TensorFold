@@ -24,6 +24,7 @@ pub const Settings = struct {
     solo: bool = false, // TF_GLM_CHUNK_SOLO: 4096 (prompt buffers for two chunks a pass, while no stream decodes) or 2048
     index_nan: bool = false, // TF_GLM_INDEX_NAN: preserve NaN index scores only when explicitly enabled
     keep_seqs: bool = false, // TF_GLM_KEEP_SEQS: 1 (a released slot keeps its sequence for its next request)
+    kept_slot: bool = true, // TF_GLM_KEPT_SLOT: 1 (keep a finished slot's latent rows) or 0 (copy every keep)
     pair: bool = true, // TF_GLM_PROMPT_PAIR: 1 (while no stream decodes, a prompt step takes two chunks, each one's exchanges under the other's sites) or 0
     pair_experts: bool = false, // TF_GLM_PAIR_EXPERTS=1: paired chunks share 128-pair NVFP4 routed-expert items (0: two 64-pair passes)
     index_split: u32 = 2048, // TF_GLM_INDEX_SPLIT: from this position on, rank 0 splits a prompt chunk's indexer rows (0: never)
@@ -141,6 +142,7 @@ pub const Settings = struct {
                 return error.BadSetting;
             }
         }
+        s.kept_slot = try keptSlot(get, problem);
         if (get("TF_GLM_PAIR_EXPERTS")) |v| {
             if (std.mem.eql(u8, v, "1")) s.pair_experts = true else if (std.mem.eql(u8, v, "0")) s.pair_experts = false else {
                 problem.* = "TF_GLM_PAIR_EXPERTS: 0 or 1";
@@ -247,6 +249,14 @@ pub const Settings = struct {
     }
 };
 
+/// TF_GLM_KEPT_SLOT=1 retains a finished sequence's latent rows; 0 restores copy-on-finish.
+pub fn keptSlot(get: *const fn ([:0]const u8) ?[]const u8, problem: *[]const u8) !bool {
+    const v = get("TF_GLM_KEPT_SLOT") orelse return true;
+    if (std.mem.eql(u8, v, "1")) return true;
+    if (std.mem.eql(u8, v, "0")) return false;
+    problem.* = "TF_GLM_KEPT_SLOT: 0 or 1";
+    return error.BadSetting;
+}
 /// The most ranks a world holds: rank 0's greedy pick gathers every rank's top-1 into one host array of this size.
 pub const max_world = 16;
 
@@ -274,7 +284,7 @@ pub fn toolPieces(s: *Settings, comptime get: *const fn ([:0]const u8) ?[]const 
 
 /// What every rank must agree on, as bytes the communicator carries.
 pub const Fingerprint = extern struct {
-    layout: u32 = 28, // this struct's version (27, plus index_nan)
+    layout: u32 = 29, // this struct's version (28, plus kept_slot)
     world: u32,
     rank: u32,
     kv8: u32 = 0,
@@ -305,6 +315,7 @@ pub const Fingerprint = extern struct {
     solo: u32 = 0, // TF_GLM_CHUNK_SOLO: rank 0's solo passes need the wider prompt buffers on every rank
     index_nan: u32 = 0, // every rank must use the same nonfinite score arithmetic
     keep_seqs: u32 = 0, // TF_GLM_KEEP_SEQS: every rank keeps a released slot's sequence alike
+    kept_slot: u32 = 1, // TF_GLM_KEPT_SLOT: every rank must retain and evict the same slot states
     l2pf: [4]u32 = @splat(0), // TF_GLM_L2PF's words: every rank prefetches alike, so none waits on a slower one's windows
     shared_expert: u32 = 1,
     gather_post: u32 = 1,
@@ -323,6 +334,7 @@ pub const Fingerprint = extern struct {
         world,
         index_nan,
         keep_seqs,
+        kept_slot,
         kv8,
         pages,
         kv_split,
@@ -399,6 +411,7 @@ pub const Fingerprint = extern struct {
             .solo = @intFromBool(s.solo),
             .index_nan = @intFromBool(s.index_nan),
             .keep_seqs = @intFromBool(s.keep_seqs),
+            .kept_slot = @intFromBool(s.kept_slot),
             .l2pf = s.l2pf.words(),
             .shared_expert = @intFromBool(s.shared_expert),
             .gather_post = @intFromBool(s.gather_post),
@@ -421,48 +434,7 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
     for (all, 0..) |f, r| {
         if (f.layout != all[0].layout) return .{ .field = .layout, .rank = r };
         if (f.rank != r) return .{ .field = .rank, .rank = r };
-        const fields = .{
-            "kv8",
-            "pages",
-            "kv_split",
-            "prompt_fixed_k",
-            "world",
-            "tiled",
-            "split",
-            "kda_wide",
-            "kda_pad",
-            "kv_live_half",
-            "pieces",
-            "pair",
-            "pair_experts",
-            "layers",
-            "mtp",
-            "mtp_chain",
-            "vision",
-            "video_tokens",
-            "max_images",
-            "max_videos",
-            "max_frames",
-            "roce_multi",
-            "roce_wide",
-            "draft_split",
-            "index_share",
-            "kv_host",
-            "solo",
-            "index_nan",
-            "keep_seqs",
-            "l2pf",
-            "shared_expert",
-            "gather_post",
-            "bits",
-            "capacity",
-            "heat_high",
-            "heat_low",
-            "kv_host_gib",
-            "config",
-            "program",
-            "checkpoint",
-        };
+        const fields = .{ "kv8", "pages", "kv_split", "prompt_fixed_k", "world", "tiled", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "pair", "pair_experts", "layers", "mtp", "mtp_chain", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "draft_split", "index_share", "kv_host", "solo", "index_nan", "keep_seqs", "kept_slot", "l2pf", "shared_expert", "gather_post", "bits", "capacity", "heat_high", "heat_low", "kv_host_gib", "config", "program", "checkpoint" };
         inline for (fields) |name| {
             if (!std.mem.eql(u8, std.mem.asBytes(&@field(f, name)), std.mem.asBytes(&@field(all[0], name))))
                 return .{ .field = @field(Fingerprint.Field, name), .rank = r };
