@@ -126,13 +126,15 @@ pub const Forward = struct {
         try o.add(b.x, b.y, b.x, rows * D);
     }
 
-    /// TP=2: every rank's partial b.y gathered (rank order) and summed in fp32 once, bf16, into b.y; TP=1: nothing.
+    /// TP: every rank's partial b.y gathered (rank order) and summed in rank order into b.y (TP=2: once in fp32,
+    /// bf16; TP=3 and up: each further rank added to that bf16 sum); TP=1: nothing.
     fn reduce(f: *const Forward, rows: usize) !void {
         const g = f.g.tp orelse return;
-        if (g.world != 2) return error.BadWorld;
+        if (g.world < 2 or g.world > 8) return error.BadWorld;
         const n = rows * f.g.w.config.hidden;
         try g.allGather(f.s, f.b.y, f.b.xg, n * 2);
         try f.ops().add(f.b.xg, f.b.xg + n * 2, f.b.y, n);
+        for (2..g.world) |r| try f.ops().add(f.b.y, f.b.xg + r * n * 2, f.b.y, n);
     }
 
     /// The final norm and lm_head of b.x's rows into b.logits (bf16 [rows][vocab]).
@@ -155,12 +157,16 @@ pub const Forward = struct {
         if (n > f.b.logit_rows) return error.TooManyRows;
         const head_w = f.g.w.head orelse return error.TiedHeadNotBuilt;
         const g = f.g.tp orelse return f.ops().mm(head_w, f.b.normed + row0 * D * 2, D, n, f.b.logits);
-        const V: usize = f.g.w.config.vocab; // TP: this rank's vocabulary half, gathered, then laid out by rows
-        const h = V / g.world;
-        const all = f.b.xg + n * h * 2;
+        const V: usize = f.g.w.config.vocab; // TP: this rank's vocabulary share, gathered, then laid out by rows
+        const cuts = @import("weights_cut.zig");
+        const hmax = cuts.widest(V, 128, g.world); // the last rank's share is the widest (weights_cut.share)
+        const all = f.b.xg + n * hmax * 2;
         try f.ops().mm(head_w, f.b.normed + row0 * D * 2, D, n, f.b.xg);
-        try g.allGather(f.s, f.b.xg, all, n * h * 2);
-        for (0..g.world) |r| try f.ops().copy(all + r * n * h * 2, h * 2, f.b.logits + r * h * 2, V * 2, n, h * 2);
+        try g.allGather(f.s, f.b.xg, all, n * hmax * 2);
+        for (0..g.world) |r| {
+            const s = cuts.share(V, 128, r, g.world);
+            try f.ops().copy(all + r * n * hmax * 2, s.len() * 2, f.b.logits + s.lo * 2, V * 2, n, s.len() * 2);
+        }
     }
 
     /// Keep the first `keep` rows of the sequence's last forward (a prompt keeps them all): KDA states, position.

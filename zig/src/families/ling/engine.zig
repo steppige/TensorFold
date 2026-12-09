@@ -7,6 +7,7 @@ const weights = @import("weights.zig");
 const fw = @import("forward.zig");
 const tp = @import("tp.zig");
 const steps = @import("steps.zig");
+pub const mtp = @import("mtp.zig");
 
 const sampler = glm.sampler;
 pub const Sampling = sampler.Sampling;
@@ -19,7 +20,7 @@ pub const window_rows = fw.window_rows;
 pub const shared_rows = 64;
 pub const max_shared = 8;
 /// The native window (max_position_embeddings): open refuses a longer context (YaRN past it is not built here).
-pub const native_window = 262144;
+pub const native_window = 524288; // 2026-12-09: prova oltre la finestra del checkpoint (262144). Niente YaRN.
 
 pub const Options = struct {
     capacity: usize, // tokens a sequence holds
@@ -27,6 +28,7 @@ pub const Options = struct {
     layers: ?[]const u32 = null, // a thin model's backbone layers, ascending (checks on a real checkpoint); null: all
     group: ?*const cuda.tp_group.Group = null, // TP=2: the ranks' group (this rank's share loads, blocks reduce)
     prompt_logits: usize = 1, // rows the prompt pass's logits hold: the last row's is all it reads (checks: more)
+    mtp_depth: u32 = 0, // > 0: load the MTP layer whole (this rank drafts: rank 0 or TP=1), drafts a round at most
 };
 
 /// Rank 0's word on its request (cancelled or not), asked before each chunk.
@@ -46,6 +48,7 @@ pub const Step = struct { at: usize, first: ?u32 };
 pub const Seq = struct {
     st: fw.State,
     sampling: ?Sampling = null, // null: greedy
+    mtp: ?mtp.Seq = null, // the drafter's part (rank 0 with the MTP layer loaded)
 };
 
 const kept = @import("kept.zig");
@@ -78,6 +81,7 @@ pub const Engine = struct {
     asleep: bool = false, // rank 0: the other ranks sleep on their lines until its next step
     dropped: std.ArrayList(u64) = .empty, // kept states dropped since the last step: rank 1 drops them first
     graphs: ?*steps.Graphs = null, // one sequence's verify windows as CUDA graphs
+    drafter: ?*mtp.Mtp = null, // the MTP layer (Options.mtp_depth > 0)
 
     /// The checkpoint at `dir` in its own format.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, ctx: *const cuda.Context, dir: []const u8, o: Options) !*Engine {
@@ -89,7 +93,7 @@ pub const Engine = struct {
         };
         defer opened.ck.close();
         const c = opened.c;
-        if (c.mtp > 0) std.log.info("{s}: the MTP layer is not loaded: drafts come from the prompt's own text only", .{dir});
+        if (c.mtp > 0 and o.mtp_depth == 0) std.log.info("{s}: the MTP layer is not loaded: drafts come from the prompt's own text only", .{dir});
         const e = try gpa.create(Engine);
         errdefer gpa.destroy(e);
         e.* = .{ .gpa = gpa, .d = d, .c = c, .m = undefined, .stream = undefined, .w = undefined, .main = undefined, .g = undefined, .att = undefined, .bp = undefined, .bd = undefined, .bs = undefined, .smp = undefined, .pairs = undefined, .capacity = o.capacity, .chunk = o.prompt_rows };
@@ -122,6 +126,16 @@ pub const Engine = struct {
         errdefer e.smp.deinit();
         e.pairs = try cuda.DeviceBuffer.alloc(d, 8 * window_rows);
         errdefer e.pairs.free();
+        if (o.mtp_depth > 0 and c.mtp > 0) {
+            e.drafter = try mtp.Mtp.init(gpa, d, &e.m, e.stream, &opened.ck, c, o.capacity, e.w.embed, o.mtp_depth);
+            errdefer {
+                e.drafter.?.deinit();
+                e.drafter = null;
+            }
+            try e.drafter.?.warm(gpa, &e.m, e.stream); // the shared EXL3 scratch grows before any graph capture
+            std.log.info("{s}: MTP layer {d} loaded whole on this rank: up to {d} drafts a round ({d:.2} GiB of scratch)", .{ dir, c.layers, e.drafter.?.depth, @as(f64, @floatFromInt(e.drafter.?.fixedBytes())) / (1 << 30) });
+        }
+        errdefer if (e.drafter) |t| t.deinit();
         errdefer {
             for (0..e.seqs.items.len) |i| e.dropSeq(i);
             e.seqs.deinit(gpa);
@@ -157,6 +171,7 @@ pub const Engine = struct {
         for (0..e.seqs.items.len) |i| e.free(i);
         e.seqs.deinit(e.gpa);
         e.pairs.free();
+        if (e.drafter) |t| t.deinit();
         e.smp.deinit();
         e.bs.deinit();
         e.bd.deinit();
@@ -181,6 +196,10 @@ pub const Engine = struct {
             const q = try e.gpa.create(Seq);
             errdefer e.gpa.destroy(q);
             q.* = .{ .st = try fw.State.init(e.gpa, e.d, &e.g, e.capacity) };
+            if (e.drafter) |t| q.mtp = t.newSeq(e.gpa) catch |err| {
+                q.st.deinit();
+                return err;
+            };
             e.seqs.items[slot] = q;
         }
         e.cur = e.seqs.items[slot].?;
@@ -243,6 +262,7 @@ pub const Engine = struct {
     /// Slot `slot`'s sequence gone, its arena freed (the stream has drained).
     fn dropSeq(e: *Engine, slot: usize) void {
         const q = e.seqs.items[slot] orelse return;
+        if (q.mtp) |*x| x.deinit();
         q.st.deinit();
         e.gpa.destroy(q);
         e.seqs.items[slot] = null;
@@ -250,6 +270,12 @@ pub const Engine = struct {
 
     /// Bytes one more stream's sequence takes: its arena.
     pub fn seqBytes(e: *const Engine) u64 {
+        const q = e.seqs.items[0].?;
+        return q.st.arena.buf.len + if (q.mtp) |*x| x.bytes() else 0;
+    }
+
+    /// seqBytes without the drafter's part: what a stream takes on a rank that holds no MTP layer.
+    pub fn trunkBytes(e: *const Engine) u64 {
         return e.seqs.items[0].?.st.arena.buf.len;
     }
 
@@ -272,6 +298,10 @@ pub const Engine = struct {
         }
         try e.send(.begin, sh, &.{});
         try e.cur.st.reset(e.stream);
+        if (e.cur.mtp) |*x| {
+            x.nheld = 0;
+            try x.st.reset(e.stream);
+        }
     }
 
     /// The whole prompt pass: chunks, then the first token from the last row; `from` restores a kept state.
@@ -308,7 +338,44 @@ pub const Engine = struct {
         };
         const part = ids[at..stop];
         try e.send(.chunk, .{ .kind = 0, .depth = @intCast(at), .seed = stop, .a = len }, part);
-        return e.chunkRun(part, at, stop, len);
+        const step = try e.chunkRun(part, at, stop, len);
+        try e.mtpPrompt(ids, at, stop);
+        return step;
+    }
+
+    /// The drafter absorbs a prompt chunk's rows whose next token the prompt holds; the last prompt row's state waits
+    /// in its `hid` for the first draft (the first token is drawn only now).
+    fn mtpPrompt(e: *Engine, ids: []const u32, at: usize, stop: usize) !void {
+        const t = e.drafter orelse return;
+        const q = if (e.cur.mtp) |*x| x else return;
+        const D: usize = e.c.hidden;
+        const rows = stop - at;
+        const known = if (stop < ids.len) rows else rows - 1;
+        if (known > 0) _ = try t.absorb(&e.m, e.stream, q, e.bp.normed, ids[at + 1 .. at + 1 + known], at);
+        if (stop == ids.len) try e.copy(q.hid.ptr, e.bp.normed + (rows - 1) * D * 2, D * 2);
+    }
+
+    /// A verify's rows (b's from row0) kept for the drafter's next absorb.
+    fn mtpRows(e: *Engine, b: *const fw.Buffers, row0: usize, rows: usize) !void {
+        if (e.drafter == null) return;
+        const q = if (e.cur.mtp) |*x| x else return;
+        const D: usize = e.c.hidden;
+        try e.copy(q.hid.ptr, b.normed + row0 * D * 2, rows * D * 2);
+    }
+
+    /// The drafter on the bound sequence: the last verify's first follow.len rows absorbed (follow: each one's next
+    /// token, the last the pending one) from position `first`, then up to `depth` drafts held in its `held`.
+    pub fn mtpDraft(e: *Engine, follow: []const u32, first: usize, depth: usize) ![]const u32 {
+        const t = e.drafter orelse return error.NoDraftHead;
+        const q = if (e.cur.mtp) |*x| x else return error.NoDraftHead;
+        if (follow.len == 0 or follow.len > window_rows) return error.BadDraftRows;
+        try t.draft(&e.m, e.stream, q, follow, first, depth);
+        return q.held[0..q.nheld];
+    }
+
+    pub fn mtpHeld(e: *Engine) []const u32 {
+        const q = if (e.cur.mtp) |*x| x else return &.{};
+        return q.held[0..q.nheld];
     }
 
     /// prefillChunk's forward of rows at .. stop of a `len`-token prompt, `part` its ids from `at`.
@@ -340,6 +407,7 @@ pub const Engine = struct {
         const f = e.forward(&e.bd);
         const at = e.cur.st.pos;
         try steps.run(e.graphs, f, &.{.{ .st = &e.cur.st, .row0 = 0, .rows = ids.len }}, @ptrCast(ids));
+        try e.mtpRows(&e.bd, 0, ids.len);
         try e.draw(e.bd.logits, ids.len, at + 1, out);
     }
 
@@ -372,6 +440,7 @@ pub const Engine = struct {
         try steps.shared(e.graphs, e.forward(&e.bs), segs[0..parts.len], @ptrCast(ids[0..rows]));
         for (parts, segs[0..parts.len]) |p, sg| {
             try e.bind(p.slot);
+            try e.mtpRows(&e.bs, sg.row0, sg.rows);
             try e.draw(e.bs.logits + sg.row0 * e.c.vocab * 2, sg.rows, sg.st.pos + 1, p.out);
         }
     }
@@ -402,7 +471,7 @@ pub const Engine = struct {
 
     /// Bytes a state kept at `at` takes: the KDA part and the MLA rows below `at`.
     pub fn stateBytes(e: *const Engine, at: usize) u64 {
-        return kept.bytes(&e.cur.st, at);
+        return kept.seqBytes(e.cur, at);
     }
 
     /// The bound sequence's state kept under a new id (the pass standing at a mark): kept.keep.

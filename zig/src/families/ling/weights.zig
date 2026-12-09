@@ -103,15 +103,25 @@ const Loader = struct {
     opts: Options,
     buf: [192]u8 = undefined,
 
-    /// This rank's even share of `total`, or null at TP=1 (the uncut path).
+    /// This rank's share of a width `total` in whole 128-wide blocks, or null at TP=1 (the uncut path).
     fn share(L: *const Loader, total: usize) ?cuts.Span {
-        return if (L.opts.world == 1) null else cuts.even(total, L.opts.rank, L.opts.world);
+        return if (L.opts.world == 1) null else cuts.share(total, 128, L.opts.rank, L.opts.world);
     }
 
-    /// Linear `role` of layer i, output rows cut to this rank's share (`out`) or its input columns (else).
+    /// This rank's heads of `heads`, `total / heads` values each (in pairs, weights_cut.heads), or null at TP=1.
+    fn shareHeads(L: *const Loader, total: usize, heads: usize) ?cuts.Span {
+        return if (L.opts.world == 1) null else cuts.headCols(heads, total / heads, L.opts.rank, L.opts.world);
+    }
+
+    /// Linear `role` of layer i (a KDA or MLA projection), output rows cut to this rank's heads (`out`) or its input
+    /// columns (else).
     fn cutLin(L: *Loader, i: u32, role: Role, out: bool) !Proj {
         const nk = names.dims(L.c, role).linear;
-        const s = L.share(if (out) nk[0] else nk[1]) orelse return L.lin(i, role);
+        const heads: usize = switch (role) {
+            .kda_b, .kda_f, .kda_g, .kda_o, .kda_q, .kda_k, .kda_v => L.c.kda_heads,
+            else => L.c.mla_heads,
+        };
+        const s = L.shareHeads(if (out) nk[0] else nk[1], heads) orelse return L.lin(i, role);
         return cuts.linear(&L.r, try L.module(i, role), nk[0], nk[1], if (out) .{ .out = &.{s} } else .{ .in = s });
     }
 
@@ -170,8 +180,9 @@ const Loader = struct {
     fn kdaFused(L: *Loader, i: u32, n: usize) !Kda {
         const d: usize = L.c.hidden;
         var b: [96]u8 = undefined;
-        const h = n / L.opts.world; // this rank's heads x 128 of each of q, k, v
-        const lo = L.opts.rank * h;
+        const hs = cuts.headCols(L.c.kda_heads, n / L.c.kda_heads, L.opts.rank, L.opts.world); // this rank's heads x 128 of each of q, k, v
+        const h = hs.len();
+        const lo = hs.lo;
         const sp = [3]cuts.Span{ .{ .lo = lo, .hi = lo + h }, .{ .lo = n + lo, .hi = n + lo + h }, .{ .lo = 2 * n + lo, .hi = 2 * n + lo + h } };
         const qkv_name = try std.fmt.bufPrint(&b, "model.layers.{d}.attention.qkv_proj", .{i});
         const qkv = if (L.opts.world == 1) try L.r.linear(qkv_name, 3 * n, d) else try cuts.linear(&L.r, qkv_name, 3 * n, d, .{ .out = &sp });
@@ -194,8 +205,8 @@ const Loader = struct {
             .g = try L.cutLin(i, .kda_g, true),
             .o = try L.cutLin(i, .kda_o, false),
             .conv = try cuts.convs(&L.r, conv, 3 * n, L.c.conv, &sp),
-            .a_log = try cuts.small(&L.r, try L.module(i, .kda_a_log), names.numel(L.c, .kda_a_log), .f32, L.share(L.c.kda_heads).?),
-            .dt_bias = try cuts.small(&L.r, try L.module(i, .kda_dt_bias), n, .f32, L.share(n).?),
+            .a_log = try cuts.small(&L.r, try L.module(i, .kda_a_log), names.numel(L.c, .kda_a_log), .f32, L.shareHeads(L.c.kda_heads, L.c.kda_heads).?),
+            .dt_bias = try cuts.small(&L.r, try L.module(i, .kda_dt_bias), n, .f32, L.shareHeads(n, L.c.kda_heads).?),
             .o_norm = try L.small(i, .kda_o_norm, .bf16),
         };
         var host: std.ArrayList(u8) = .empty;
@@ -249,7 +260,7 @@ const Loader = struct {
         return .{
             .router = try L.small(i, .router, .bf16),
             .bias = if (c.expert_bias) try routerBias(&L.r, i) else 0,
-            .routed = try L.r.experts(i, count, x[0], x[1], lim.routed, L.share(x[0])),
+            .routed = try L.r.experts(i, count, x[0], x[1], lim.routed, if (L.opts.world == 1) null else try cuts.moeShare(c, x[0], i, L.opts.rank, L.opts.world)),
             .shared = if (c.shared_inter > 0) try L.mlp(try std.fmt.bufPrint(&b, "model.layers.{d}.mlp.shared_experts.", .{i}), .shared_gate) else null,
             .experts = count,
             .shared_limit = lim.shared,
@@ -295,7 +306,7 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, stream: cuda.Stream, 
         return error.LingFormat;
     }
     var why: config.Why = .{};
-    const rc = cuts.rankConfig(c, opts.world, &why) catch |err| {
+    const rc = cuts.rankConfig(c, opts.world, opts.rank, &why) catch |err| {
         std.log.err("{s}", .{why.text()});
         return err;
     };
@@ -324,6 +335,45 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, stream: cuda.Stream, 
     const hd = names.dims(&w.config, .lm_head).linear;
     if (!c.tie) w.head = if (L.share(hd[0])) |s| try cuts.linear(&L.r, "lm_head", hd[0], hd[1], .{ .out = &.{s} }) else try L.r.linear("lm_head", hd[0], hd[1]);
     return w;
+}
+
+/// The MTP layer's own tensors past its MLA + MoE block: the two input norms, eh_proj (2 hidden -> hidden), its final norm.
+pub const MtpExtra = struct { enorm: u64, hnorm: u64, eh: Proj, final_norm: u64 };
+
+/// The MTP layer (index c.layers) whole on this device, for a rank that drafts alone (TP rank 0, or TP=1): its block
+/// at the checkpoint's full widths, eh_proj and norms, and the whole lm_head (the drafts' argmax reads every logit).
+/// The returned Weights' `norm` is the MTP's final_layernorm (Forward.final applies it); `embed` is left 0 for the
+/// caller to point at the backbone's (whole on every rank).
+pub fn loadMtp(gpa: std.mem.Allocator, d: *const cuda.Driver, stream: cuda.Stream, pack: *const cuda.modelopt.Packer, ck: *core.Checkpoint, c: Config) !struct { w: Weights, x: MtpExtra } {
+    if (c.mtp == 0) return error.NoMtpLayer;
+    if (c.quant == .fp8_block128 or c.quant == .nvfp4) return error.LingFormat;
+    var why: config.Why = .{};
+    const rc = cuts.rankConfig(c, 1, 0, &why) catch |err| {
+        std.log.err("{s}", .{why.text()});
+        return err;
+    };
+    var w: Weights = .{ .config = rc, .rank = 0, .world = 1, .store = .{ .gpa = gpa, .d = d } };
+    const full = c;
+    var L: Loader = .{ .r = .{ .gpa = gpa, .stream = stream, .pack = pack, .ck = ck, .c = &full, .store = &w.store }, .c = &full, .opts = .{ .rank = 0, .world = 1 } };
+    errdefer w.store.drop(L.r.settled());
+    const out = try gpa.alloc(Layer, 1);
+    errdefer gpa.free(out);
+    const i = c.layers;
+    out[0] = try L.layer(i);
+    ck.release();
+    const D: usize = c.hidden;
+    var b: [96]u8 = undefined;
+    var x: MtpExtra = undefined;
+    x.enorm = try L.r.small(try std.fmt.bufPrint(&b, "model.layers.{d}.enorm.weight", .{i}), D, .bf16);
+    x.hnorm = try L.r.small(try std.fmt.bufPrint(&b, "model.layers.{d}.hnorm.weight", .{i}), D, .bf16);
+    x.final_norm = try L.r.small(try std.fmt.bufPrint(&b, "model.layers.{d}.final_layernorm.weight", .{i}), D, .bf16);
+    x.eh = try L.r.linear(try std.fmt.bufPrint(&b, "model.layers.{d}.eh_proj", .{i}), D, 2 * D);
+    w.layers = out;
+    w.norm = x.final_norm;
+    const hd = names.dims(&w.config, .lm_head).linear;
+    if (!c.tie) w.head = try L.r.linear("lm_head", hd[0], hd[1]);
+    ck.release();
+    return .{ .w = w, .x = x };
 }
 
 /// KDA's head_dim (keys and values; v_head_dim is MLA's) and taps against cuda.kda: the one check, at open.

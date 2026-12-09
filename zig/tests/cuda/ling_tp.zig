@@ -86,54 +86,69 @@ pub fn run(gpu: check.Gpu, rest: []const [:0]const u8) !void {
         }
         e.asleep = cuda.tp_watch.open();
     }
-    const V: usize = e.c.vocab;
-    var forced: ?[]const u32 = null;
-    var all_ids: []u32 = &.{};
-    if (ids_file) |f| {
-        const raw = try std.Io.Dir.cwd().readFileAlloc(gpu.io, f, a, .limited(1 << 24));
-        all_ids = try a.alloc(u32, raw.len / 4);
-        @memcpy(std.mem.sliceAsBytes(all_ids), raw[0 .. all_ids.len * 4]);
-        P = all_ids.len / 2;
-        steps = all_ids.len - P - 1;
-        forced = all_ids[P..];
+    // --ids a.ids,b.ids,...: one load, every text in turn; OUT is then a directory with <name>.bin for each
+    var files: std.ArrayList(?[]const u8) = .empty;
+    if (ids_file) |list| {
+        var it = std.mem.splitScalar(u8, list, ',');
+        while (it.next()) |x| try files.append(a, x);
+    } else try files.append(a, null);
+    const many = files.items.len > 1;
+    for (files.items) |one| {
+        const ids_file_one = one;
+        const out_path: []const u8 = if (many) blk: {
+            const base = std.fs.path.basename(one.?);
+            const stem = if (std.mem.endsWith(u8, base, ".ids")) base[0 .. base.len - 4] else base;
+            break :blk try std.fmt.allocPrint(a, "{s}/{s}.bin", .{ rest[1], stem });
+        } else rest[1];
+        const V: usize = e.c.vocab;
+        var forced: ?[]const u32 = null;
+        var all_ids: []u32 = &.{};
+        if (ids_file_one) |f| {
+            const raw = try std.Io.Dir.cwd().readFileAlloc(gpu.io, f, a, .limited(1 << 24));
+            all_ids = try a.alloc(u32, raw.len / 4);
+            @memcpy(std.mem.sliceAsBytes(all_ids), raw[0 .. all_ids.len * 4]);
+            P = all_ids.len / 2;
+            steps = all_ids.len - P - 1;
+            forced = all_ids[P..];
+        }
+        const ids = try a.alloc(u32, P);
+        var rng = std.Random.DefaultPrng.init(0x6c696e67 +% seed);
+        for (ids) |*t| t.* = rng.random().uintLessThan(u32, @intCast(@min(V, 30000)));
+        if (forced != null) @memcpy(ids, all_ids[0..P]);
+        const rows = steps + 1;
+        const logits = try a.alloc(u16, rows * V);
+        const toks = try a.alloc(u32, rows);
+        var keep: Keep = .{ .e = e };
+        const at = [_]u32{resume_at orelse 0};
+        const marks: ?engine.Marks = if (resume_at != null) .{ .at = &at, .ctx = &keep, .call = Keep.call } else null;
+        var all = std.crypto.hash.sha2.Sha256.init(.{});
+        try greedy(e, ids, null, marks, toks, logits, win, &all, forced);
+        if (keep.err) |err| return err;
+        var same: usize = rows;
+        if (resume_at) |m| { // resumed == fresh: the same prompt again from the state kept at m, every row's bytes compared
+            const toks2 = try a.alloc(u32, rows);
+            const logits2 = try a.alloc(u16, rows * V);
+            var all2 = std.crypto.hash.sha2.Sha256.init(.{});
+            try greedy(e, ids, .{ .id = keep.id orelse return error.NoKeptState, .at = m }, null, toks2, logits2, win, &all2, forced);
+            same = 0;
+            for (0..rows) |r| same += @intFromBool(toks[r] == toks2[r] and std.mem.eql(u16, logits[r * V ..][0..V], logits2[r * V ..][0..V]));
+            std.debug.print("RESULT ling-tp resumed at {d} == fresh: {d}/{d} rows byte-equal\n", .{ m, same, rows });
+        }
+        var dg: [32]u8 = undefined;
+        all.final(&dg);
+        std.debug.print("RESULT ling-tp windows of {d}: every row's logits and draws sha256 {x}\n", .{ win, dg[0..8] });
+        var buf: std.ArrayList(u8) = .empty;
+        try buf.appendSlice(a, "TFLTP001");
+        for ([_]u32{ p.world, @intCast(V), @intCast(rows) }) |v| try buf.appendSlice(a, std.mem.asBytes(&v));
+        try buf.appendSlice(a, std.mem.sliceAsBytes(toks));
+        try buf.appendSlice(a, std.mem.sliceAsBytes(logits));
+        try std.Io.Dir.cwd().writeFile(gpu.io, .{ .sub_path = out_path, .data = buf.items });
+        std.debug.print("RESULT ling-tp world {d}: {d} prompt ids, {d} greedy rows; tokens {any}\n", .{ p.world, P, steps, toks[0..@min(rows, 16)] });
+        if (same != rows) return error.ResumedDiffers;
+        check.pass("ling-tp world {d}: rows saved in {s}", .{ p.world, out_path });
     }
-    const ids = try a.alloc(u32, P);
-    var rng = std.Random.DefaultPrng.init(0x6c696e67 +% seed);
-    for (ids) |*t| t.* = rng.random().uintLessThan(u32, @intCast(@min(V, 30000)));
-    if (forced != null) @memcpy(ids, all_ids[0..P]);
-    const rows = steps + 1;
-    const logits = try a.alloc(u16, rows * V);
-    const toks = try a.alloc(u32, rows);
-    var keep: Keep = .{ .e = e };
-    const at = [_]u32{resume_at orelse 0};
-    const marks: ?engine.Marks = if (resume_at != null) .{ .at = &at, .ctx = &keep, .call = Keep.call } else null;
-    var all = std.crypto.hash.sha2.Sha256.init(.{});
-    try greedy(e, ids, null, marks, toks, logits, win, &all, forced);
-    if (keep.err) |err| return err;
-    var same: usize = rows;
-    if (resume_at) |m| { // resumed == fresh: the same prompt again from the state kept at m, every row's bytes compared
-        const toks2 = try a.alloc(u32, rows);
-        const logits2 = try a.alloc(u16, rows * V);
-        var all2 = std.crypto.hash.sha2.Sha256.init(.{});
-        try greedy(e, ids, .{ .id = keep.id orelse return error.NoKeptState, .at = m }, null, toks2, logits2, win, &all2, forced);
-        same = 0;
-        for (0..rows) |r| same += @intFromBool(toks[r] == toks2[r] and std.mem.eql(u16, logits[r * V ..][0..V], logits2[r * V ..][0..V]));
-        std.debug.print("RESULT ling-tp resumed at {d} == fresh: {d}/{d} rows byte-equal\n", .{ m, same, rows });
-    }
-    var dg: [32]u8 = undefined;
-    all.final(&dg);
-    std.debug.print("RESULT ling-tp windows of {d}: every row's logits and draws sha256 {x}\n", .{ win, dg[0..8] });
     cuda.tp_watch.ended(); // rank 1 leaves on the end step: its line closing from here is expected
     try e.end();
-    var buf: std.ArrayList(u8) = .empty;
-    try buf.appendSlice(a, "TFLTP001");
-    for ([_]u32{ p.world, @intCast(V), @intCast(rows) }) |v| try buf.appendSlice(a, std.mem.asBytes(&v));
-    try buf.appendSlice(a, std.mem.sliceAsBytes(toks));
-    try buf.appendSlice(a, std.mem.sliceAsBytes(logits));
-    try std.Io.Dir.cwd().writeFile(gpu.io, .{ .sub_path = rest[1], .data = buf.items });
-    std.debug.print("RESULT ling-tp world {d}: {d} prompt ids, {d} greedy rows; tokens {any}\n", .{ p.world, P, steps, toks[0..@min(rows, 16)] });
-    if (same != rows) return error.ResumedDiffers;
-    check.pass("ling-tp world {d}: rows saved in {s}", .{ p.world, rest[1] });
 }
 
 /// The pass's mark: the state kept there (an error kept for after the pass).

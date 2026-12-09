@@ -48,6 +48,28 @@ const Owned = struct { gpa: std.mem.Allocator, e: *engine.Engine, lanes: ling_la
 /// `explain` words this family's open refusals too (where to set the rank, the world and the id).
 pub const explains_open = true;
 
+/// TF_LING_CONTEXT_CEILING: --context past config.json's 262144. Past the trained window: plain RoPE, or YaRN with TF_LING_YARN.
+pub const ceiling_switch = "TF_LING_CONTEXT_CEILING";
+
+/// TF_LING_MTP=N: rank 0 (or TP=1) loads the checkpoint's MTP layer whole and drafts up to N tokens a round
+/// (0 or unset: off, copies only). Off as well when the server runs with --no-drafts.
+pub fn mtpDepth(o: Options, rank: u32) !u32 {
+    if (!o.drafts or rank != 0) return 0;
+    const raw = std.c.getenv("TF_LING_MTP") orelse return 0;
+    const text = std.mem.span(raw);
+    if (text.len == 0) return 0;
+    const n = std.fmt.parseInt(u32, text, 10) catch return error.InvalidEnvironment;
+    return @min(n, @import("mtp.zig").max_depth);
+}
+
+pub fn raisedCeiling() !?u64 {
+    const raw = std.c.getenv("TF_LING_CONTEXT_CEILING") orelse return null;
+    const text = std.mem.span(raw);
+    if (text.len == 0) return null;
+    return std.fmt.parseInt(u64, text, 10) catch error.InvalidEnvironment;
+}
+
+
 /// Bytes this rank's weights take on its GPU, for the server's admission: weights.load's buffers, from the headers.
 pub fn weightShare(a: std.mem.Allocator, io: std.Io, dir: []const u8, total: u64, drafts: bool, rank: u32, world: u32) u64 {
     _ = drafts; // drafts come from the prompt's text: the MTP layer is never loaded
@@ -88,7 +110,7 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     own.* = .{ .gpa = gpa, .e = undefined };
     if (p.world > 1) own.group = try tp.group(io, p);
     errdefer if (own.group) |*g| g.close();
-    own.e = try engine.Engine.init(gpa, io, ctx.d, ctx, dir, .{ .capacity = capacity(o.context), .group = if (own.group) |*g| g else null });
+    own.e = try engine.Engine.init(gpa, io, ctx.d, ctx, dir, .{ .capacity = capacity(o.context), .group = if (own.group) |*g| g else null, .mtp_depth = try mtpDepth(o, p.rank) });
     errdefer own.e.deinit();
     var peer: ?Peer = null;
     if (own.group) |*g| {
@@ -102,6 +124,11 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         const bytes = try content.finish();
         try load_cache.finishAfter(.{ io, try digest(gpa, io, dir, o, bytes) }, cuda.tp_watch.ready); // the ranks agree
         peer = try peerRoom(gpa, ctx.d, g, own.e.stream, o.room); // rank 0 admits streams by the smallest room
+        if (peer) |*pr| if (own.e.drafter != null) { // a peer holds no MTP part: its room in rank 0's stream bytes
+            const all = own.e.seqBytes();
+            const trunk = own.e.trunkBytes();
+            pr.bytes = @intCast(@as(u128, pr.bytes) * all / trunk);
+        };
         if (p.rank != 0) { // a follower never serves: rank 0's steps, then it leaves the process
             tp.follow(own.e, io) catch |err| {
                 std.log.err("rank {d}: following rank 0 stopped ({s})", .{ p.rank, @errorName(err) });
@@ -136,6 +163,8 @@ fn digest(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, o: Options, bytes
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update(text);
     h.update(std.mem.asBytes(&[_]u64{o.context}));
+    h.update(std.mem.asBytes(&[_]f64{(try @import("graph.zig").yarnFactor()) orelse 1})); // the ranks rope alike
+    if (std.c.getenv(weights.cuts.moe_extra_switch)) |q| h.update(std.mem.span(q)); // and cut the experts alike
     h.update(&try core.checkpoint_identity.identity(gpa, io, dir)); // the index, each shard's name, size and header
     h.update(&bytes);
     return h.finalResult();
@@ -153,6 +182,7 @@ fn peerRoom(gpa: std.mem.Allocator, d: *const cuda.Driver, g: *const cuda.tp_gro
     const all = try gpa.alloc(u64, g.world);
     defer gpa.free(all);
     try buf.download(0, std.mem.sliceAsBytes(all));
+    if (g.rank == 0) for (all, 0..) |r, q| std.log.info("rank {d}: {d:.2} GiB of room after its load", .{ q, @as(f64, @floatFromInt(r)) / (1 << 30) });
     return smallest(all);
 }
 
@@ -218,14 +248,14 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {
         error.Quant => "Ling-3.1 on CUDA reads EXL3 packs (and bf16 for checks): the log names what config.json has",
         error.LingFormat => "Ling-3.1 on CUDA reads EXL3 packs (and bf16 for checks): FP8 and NVFP4 checkpoints are not loaded yet",
-        error.LingContext => "Ling-3.1 on CUDA serves up to its native 262,144 positions: lower --context (YaRN past it is not built here)",
+        error.LingContext => "Ling on CUDA serves up to 524,288 positions in this build: lower --context (past the checkpoint 262,144 is plain RoPE, YaRN is not built)",
         error.NoDraftHead => "Ling-3.1 on CUDA drafts from the prompt's own text only: its MTP layer is not loaded yet",
         error.InfiniteBiasPair => "a MoE layer's expert_bias puts +inf and -inf in one routing group (it scores NaN): the log names it",
         error.QuantizedRouter => "Ling-3.1's routing kernels read a bf16 router (mlp.gate): this checkpoint quantized it",
         error.PromptTooLong => "the prompt and its reply exceed the window: raise --context",
-        error.NoRank => "Ling at TP over hosts: set TF_LING_RANK and TF_LING_WORLD (1 or 2) on every host, or neither for one GPU",
-        error.TpWorld => "Ling on CUDA runs on one GPU or two ranks: set TF_LING_WORLD to 1 or 2",
-        error.NoCommId => "Ling's ranks meet over NCCL: with TF_LING_WORLD 2, set NCCL_COMM_ID to rank 0's address:port on every host",
+        error.NoRank => "Ling at TP over hosts: set TF_LING_RANK and TF_LING_WORLD (1 to 8) on every host, or neither for one GPU",
+        error.TpWorld => "Ling on CUDA runs on one GPU or up to eight ranks: set TF_LING_WORLD to 1 to 8",
+        error.NoCommId => "Ling's ranks meet over NCCL: with TF_LING_WORLD above 1, set NCCL_COMM_ID to rank 0's address:port on every host",
         error.TpFormat => "TP=2 reads EXL3 packs (their 128-wide blocks are the cuts): serve another format on one GPU",
         error.TpShape => "this checkpoint's heads or widths do not split into two shares of whole 128-wide blocks (the log names which)",
         error.RopeScaling => "config.json sets rope_scaling: Ling on CUDA runs the plain rope within the native window",

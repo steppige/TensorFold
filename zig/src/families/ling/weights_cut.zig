@@ -28,33 +28,157 @@ pub fn even(total: usize, rank: usize, world: usize) Span {
     return .{ .lo = rank * w, .hi = (rank + 1) * w };
 }
 
-/// A rank's config: heads and widths divided by the world, each share whole 128-wide blocks (EXL3's tiles).
-pub fn rankConfig(c: config.Config, world: u32, why: *config.Why) !config.Config {
+/// Rank `rank`'s share of `units` whole units: the first `units % world` ranks take one more (TP=3: 4/3/3 of 10).
+pub fn units(n: usize, rank: usize, world: usize) Span {
+    const base = n / world;
+    const extra = n % world;
+    const lo = rank * base + @min(rank, extra);
+    return .{ .lo = lo, .hi = lo + base + @intFromBool(rank < extra) };
+}
+
+/// units() with the extra units on the last ranks instead (TP=3: 3/3/4 of 10).
+pub fn unitsLast(n: usize, rank: usize, world: usize) Span {
+    const r = units(n, world - 1 - rank, world); // the mirror rank's count, laid out from the front
+    const base = n / world;
+    const extra = n % world;
+    const first_plain = world - extra; // ranks before this one hold `base` each
+    const lo = if (rank < first_plain) rank * base else first_plain * base + (rank - first_plain) * (base + 1);
+    return .{ .lo = lo, .hi = lo + r.len() };
+}
+
+/// TF_LING_MOE_EXTRA=a,b,c (one count a rank, summing to the MoE layers): when the routed experts' width does not
+/// split evenly (Ling-3.2 at TP=3: 10 blocks, 3/3/3 and one more), in how many MoE layers each rank holds the extra
+/// block, spread evenly over the layers. Unset: the last rank holds it in every layer (share()), as before.
+pub const moe_extra_switch = "TF_LING_MOE_EXTRA";
+
+pub fn moeQuota(c: *const config.Config, world: usize) !?[8]u32 {
+    const raw = std.c.getenv(moe_extra_switch) orelse return null;
+    const text = std.mem.span(raw);
+    if (text.len == 0 or world <= 1) return null;
+    var q: [8]u32 = @splat(0);
+    var it = std.mem.splitScalar(u8, text, ',');
+    var n: usize = 0;
+    var sum: usize = 0;
+    while (it.next()) |part| : (n += 1) {
+        if (n >= world) return error.InvalidEnvironment;
+        q[n] = std.fmt.parseInt(u32, std.mem.trim(u8, part, " "), 10) catch return error.InvalidEnvironment;
+        sum += q[n];
+    }
+    const moe_layers = c.layers - c.dense_layers;
+    if (n != world or sum != moe_layers or (c.moe_inter / 128) % world != 1) {
+        std.log.err("{s}={s}: needs {d} counts summing to the {d} MoE layers, and a width of {d} blocks one past a multiple of {d}", .{ moe_extra_switch, text, world, moe_layers, c.moe_inter / 128, world });
+        return error.InvalidEnvironment;
+    }
+    return q;
+}
+
+/// The rank holding MoE layer `layer`'s extra block under `quota`: layers dealt in order to the rank furthest behind
+/// its share (ties to the lowest rank), so each rank's layers spread over the depth.
+pub fn moeOwner(c: *const config.Config, quota: [8]u32, world: usize, layer: u32) usize {
+    const n: i64 = @intCast(c.layers - c.dense_layers);
+    var given: [8]i64 = @splat(0);
+    var owner: usize = 0;
+    var j: u32 = c.dense_layers;
+    while (j <= layer) : (j += 1) {
+        const k: i64 = j - c.dense_layers + 1;
+        var best: ?usize = null;
+        var lead: i64 = 0;
+        for (0..world) |r| {
+            if (given[r] >= quota[r]) continue;
+            const v = @as(i64, quota[r]) * k - given[r] * n;
+            if (best == null or v > lead) {
+                best = r;
+                lead = v;
+            }
+        }
+        owner = best.?;
+        given[owner] += 1;
+    }
+    return owner;
+}
+
+/// Rank `rank`'s share of the routed experts' width `total` in MoE layer `layer` (share() without a quota).
+pub fn moeShare(c: *const config.Config, total: usize, layer: u32, rank: usize, world: usize) !Span {
+    const quota = (try moeQuota(c, world)) orelse return share(total, 128, rank, world);
+    const owner = moeOwner(c, quota, world, layer);
+    const base = total / 128 / world;
+    var lo: usize = 0;
+    for (0..rank) |r| lo += base + @intFromBool(r == owner);
+    const w = base + @intFromBool(rank == owner);
+    return .{ .lo = lo * 128, .hi = (lo + w) * 128 };
+}
+
+test "a quota of 13/24/31 over 68 MoE layers deals each rank its count, spread over the depth" {
+    var c: config.Config = undefined;
+    c.layers = 72;
+    c.dense_layers = 4;
+    c.moe_inter = 1280;
+    const q = [8]u32{ 13, 24, 31, 0, 0, 0, 0, 0 };
+    var got: [3]u32 = @splat(0);
+    for (4..72) |l| got[moeOwner(&c, q, 3, @intCast(l))] += 1;
+    try std.testing.expectEqualSlices(u32, &.{ 13, 24, 31 }, &got);
+}
+
+/// Rank `rank`'s share of `total` in whole `unit`s (128-wide blocks for widths and the vocabulary). The extra blocks
+/// go to the last ranks, rank 0 (it serves the API and holds the heads' extra pair) keeps the smallest share.
+pub fn share(total: usize, unit: usize, rank: usize, world: usize) Span {
+    const u = unitsLast(total / unit, rank, world);
+    return .{ .lo = u.lo * unit, .hi = u.hi * unit };
+}
+
+/// The widest rank's share of `total` (the last rank's: share()).
+pub fn widest(total: usize, unit: usize, world: usize) usize {
+    return share(total, unit, world - 1, world).len();
+}
+
+/// Rank `rank`'s heads of `heads`, in pairs: an MLA head's q is 192 wide, so a pair is the smallest share on whole
+/// 128-wide blocks (TP=3 over 64 heads: 22/22/20). Even worlds dividing the pairs get the even share as before.
+pub fn heads(n: usize, rank: usize, world: usize) Span {
+    const p = units(n / 2, rank, world);
+    return .{ .lo = p.lo * 2, .hi = p.hi * 2 };
+}
+
+/// `per` values a head, for rank `rank`'s heads of `n`.
+pub fn headCols(n: usize, per: usize, rank: usize, world: usize) Span {
+    const h = heads(n, rank, world);
+    return .{ .lo = h.lo * per, .hi = h.hi * per };
+}
+
+/// A rank's config: heads (in pairs) and widths (in whole 128-wide blocks, EXL3's tiles) shared over the world; a
+/// world that does not divide them leaves the first ranks one unit more (TP=3: heads 22/22/20, experts 512/384/384).
+pub fn rankConfig(c: config.Config, world: u32, rank: u32, why: *config.Why) !config.Config {
     if (world == 1) return c;
     if (c.quant != .exl3) {
         why.set("TP over {d} ranks reads EXL3 packs only (their 128-wide blocks are the cuts)", .{world});
         return error.TpFormat;
     }
+    if (rank >= world) return error.BadRank;
     var r = c;
-    r.kda_heads = c.kda_heads / world;
-    r.mla_heads = c.mla_heads / world;
-    r.dense_inter = c.dense_inter / world;
-    r.moe_inter = c.moe_inter / world;
-    r.shared_inter = c.shared_inter / world;
-    const parts = [_]struct { []const u8, u32, u32, u32 }{
-        .{ "KDA heads x 128", c.kda_heads * c.kda_dim, r.kda_heads * c.kda_dim, 1 },
-        .{ "MLA heads x qk", c.mla_heads * c.qkDim(), r.mla_heads * c.qkDim(), 1 },
-        .{ "intermediate_size", c.dense_inter, r.dense_inter, @intFromBool(c.dense_layers > 0) },
-        .{ "moe_intermediate_size", c.moe_inter, r.moe_inter, 1 },
-        .{ "the shared expert's width", c.shared_inter, r.shared_inter, @intFromBool(c.shared_inter > 0) },
-        .{ "vocab_size", c.vocab, c.vocab / world, 1 },
+    const widths = [_]struct { []const u8, u32, u32 }{
+        .{ "intermediate_size", c.dense_inter, @intFromBool(c.dense_layers > 0) },
+        .{ "moe_intermediate_size", c.moe_inter, 1 },
+        .{ "the shared expert's width", c.shared_inter, @intFromBool(c.shared_inter > 0) },
+        .{ "vocab_size", c.vocab, 1 },
     };
-    for (parts) |p| if (p[3] == 1 and (p[1] % world != 0 or p[2] * world != p[1] or p[2] % 128 != 0 or p[2] == 0)) {
+    for (widths) |p| if (p[2] == 1 and (p[1] % 128 != 0 or p[1] / 128 < world)) {
         why.set("{s} {d} does not split into {d} shares of whole 128-wide blocks", .{ p[0], p[1], world });
         return error.TpShape;
     };
-    if (c.kda_heads % world != 0 or c.mla_heads % world != 0) {
-        why.set("{d} KDA and {d} MLA heads do not split over {d} ranks", .{ c.kda_heads, c.mla_heads, world });
+    if (c.kda_heads % 2 != 0 or c.mla_heads % 2 != 0 or c.kda_heads / 2 < world or c.mla_heads / 2 < world or
+        (c.kda_heads * c.kda_dim) % 128 != 0)
+    {
+        why.set("{d} KDA and {d} MLA heads do not split in pairs over {d} ranks", .{ c.kda_heads, c.mla_heads, world });
+        return error.TpShape;
+    }
+    r.kda_heads = @intCast(heads(c.kda_heads, rank, world).len());
+    r.mla_heads = @intCast(heads(c.mla_heads, rank, world).len());
+    if (c.dense_layers > 0) r.dense_inter = @intCast(share(c.dense_inter, 128, rank, world).len());
+    r.moe_inter = @intCast(share(c.moe_inter, 128, rank, world).len());
+    if (try moeQuota(&c, world) != null) r.moe_inter = @intCast(widest(c.moe_inter, 128, world)); // buffers: the widest layer
+    if (c.shared_inter > 0) r.shared_inter = @intCast(share(c.shared_inter, 128, rank, world).len());
+    // each head's columns stay on whole blocks: KDA heads are 128 wide, MLA heads in pairs (2 x 192, 2 x 256, 2 x 128)
+    if ((r.mla_heads * c.qkDim()) % 128 != 0 or (r.mla_heads * (c.nope + c.v_dim)) % 128 != 0 or (r.mla_heads * c.v_dim) % 128 != 0) {
+        why.set("{d} MLA heads a rank are not whole 128-wide blocks", .{r.mla_heads});
         return error.TpShape;
     }
     return r;
@@ -200,15 +324,37 @@ pub fn expertTrellis(a: std.mem.Allocator, g: Reader.Group, k: usize, by_cols: b
 test "a TP=2 config halves heads and widths on whole 128-wide blocks; other worlds and shapes are refused" {
     var why: config.Why = .{};
     var c = try config.parse(std.testing.allocator, @embedFile("fixtures/config.json"), &why);
-    try std.testing.expectError(error.TpFormat, rankConfig(c, 2, &why));
+    try std.testing.expectError(error.TpFormat, rankConfig(c, 2, 0, &why));
     c.quant = .exl3;
-    const r = try rankConfig(c, 2, &why);
+    const r = try rankConfig(c, 2, 0, &why);
     try std.testing.expectEqual(@as(u32, 32), r.kda_heads);
     try std.testing.expectEqual(@as(u32, 32), r.mla_heads);
     try std.testing.expectEqual(@as(u32, 640), r.moe_inter);
     try std.testing.expectEqual(@as(u32, 5120), r.dense_inter);
     try std.testing.expectEqual(c.vocab, r.vocab); // the head's half is the loader's; logits stay whole
-    try std.testing.expectEqual(Span{ .lo = 78592, .hi = 157184 }, even(c.vocab, 1, 2));
+    try std.testing.expectEqual(Span{ .lo = 78592, .hi = 157184 }, share(c.vocab, 128, 1, 2));
     c.moe_inter = 128;
-    try std.testing.expectError(error.TpShape, rankConfig(c, 2, &why));
+    try std.testing.expectError(error.TpShape, rankConfig(c, 2, 0, &why));
+}
+
+test "TP=3 shares: heads 22/22/20 in pairs, experts 512/384/384, the vocabulary on 128-wide blocks" {
+    var why: config.Why = .{};
+    var c = try config.parse(std.testing.allocator, @embedFile("fixtures/config.json"), &why);
+    c.quant = .exl3;
+    const want_h = [_]u32{ 22, 22, 20 };
+    const want_e = [_]u32{ 384, 384, 512 };
+    var vsum: usize = 0;
+    for (0..3) |rk| {
+        const r = try rankConfig(c, 3, @intCast(rk), &why);
+        try std.testing.expectEqual(want_h[rk], r.kda_heads);
+        try std.testing.expectEqual(want_h[rk], r.mla_heads);
+        try std.testing.expectEqual(want_e[rk], r.moe_inter);
+        vsum += share(c.vocab, 128, rk, 3).len();
+    }
+    try std.testing.expectEqual(@as(usize, c.vocab), vsum);
+    try std.testing.expectEqual(Span{ .lo = 0, .hi = 22 }, heads(64, 0, 3));
+    try std.testing.expectEqual(Span{ .lo = 44, .hi = 64 }, heads(64, 2, 3));
+    try std.testing.expectEqual(Span{ .lo = 768, .hi = 1280 }, share(1280, 128, 2, 3));
+    try std.testing.expectEqual(Span{ .lo = 384, .hi = 768 }, share(1280, 128, 1, 3));
+    try std.testing.expectEqual(@as(usize, 410 * 128), widest(c.vocab, 128, 3));
 }

@@ -178,8 +178,9 @@ pub const Buffers = struct {
             lanes = true;
         };
         const nch = latent.chunksFor(capacity);
-        const ar = attRows(rows, nch, HM);
-        if (att) |x| if (x.nch != nch or x.ar < ar) return error.AttScratch;
+        var ar = attRows(rows, nch, HM);
+        if (att) |x| if (x.nch != nch) return error.AttScratch;
+        if (att) |x| ar = @min(ar, x.ar); // a smaller shared scratch: attention in blocks of its rows (the MTP's)
         const pb: [3]usize = if (att != null) .{ 0, 0, 0 } else partialBytes(nch, ar, HM); // shared: none of its own
         const W: usize = w.world;
         const lr = logit_rows;
@@ -196,7 +197,7 @@ pub const Buffers = struct {
             rows * width * 2,                                rows * (width / 64 + 1) * 4,  rows * E * 4,                                                                            glue_router_ks * rows * E * 4,
             pairs * 4,                                       pairs * 4,                    pairs * 4,                                                                               cuda.grouped.maxItems(pairs, E + 1, 16) * 12,
             8,                                               pairs * 4,                    hist * 4,                                                                                pairs * c.moe_inter * 2,
-            @max(pairs, if (lanes) E * rows else 0) * D * 2, lr * @as(usize, c.vocab) * 2, if (W > 1) @max(rows * 2 * D * W, lr * (@as(usize, c.vocab) / W * (W + 1))) * 2 else 16,
+            @max(pairs, if (lanes) E * rows else 0) * D * 2, lr * @as(usize, c.vocab) * 2, if (W > 1) @max(rows * 2 * D * W, lr * (@import("weights_cut.zig").widest(c.vocab, 128, W) * (W + 1))) * 2 else 16,
         };
         var p: [sizes.len]u64 = undefined;
         const a = try Arena.init(d, &sizes, &p);

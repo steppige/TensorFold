@@ -49,7 +49,11 @@ pub fn Walk(comptime Sink: type) type {
         }
 
         fn share(w: *const W, total: usize) ?Span {
-            return if (w.world == 1) null else cuts.even(total, w.rank, w.world);
+            return if (w.world == 1) null else cuts.share(total, 128, w.rank, w.world);
+        }
+
+        fn shareHeads(w: *const W, total: usize, heads: usize) ?Span {
+            return if (w.world == 1) null else cuts.headCols(heads, total / heads, w.rank, w.world);
         }
 
         fn module(w: *W, i: u32, role: Role) ![]const u8 {
@@ -91,7 +95,11 @@ pub fn Walk(comptime Sink: type) type {
         fn cutLin(w: *W, i: u32, role: Role, out: bool) !void {
             const nk = names.dims(w.c, role).linear;
             const m = try w.module(i, role);
-            const s = w.share(if (out) nk[0] else nk[1]) orelse return w.linear(m, nk[0], nk[1]);
+            const heads: usize = switch (role) {
+                .kda_b, .kda_f, .kda_g, .kda_o, .kda_q, .kda_k, .kda_v => w.c.kda_heads,
+                else => w.c.mla_heads,
+            };
+            const s = w.shareHeads(if (out) nk[0] else nk[1], heads) orelse return w.linear(m, nk[0], nk[1]);
             if (out) try w.cutLinear(m, nk[0], nk[1], &.{s}, null) else try w.cutLinear(m, nk[0], nk[1], &.{}, s);
         }
 
@@ -140,15 +148,16 @@ pub fn Walk(comptime Sink: type) type {
                 try w.small(i, .kda_dt_bias, 4);
                 return w.small(i, .kda_o_norm, 2);
             }
-            const h = n / w.world;
-            const lo = w.rank * h;
+            const hs = cuts.headCols(w.c.kda_heads, n / w.c.kda_heads, w.rank, w.world);
+            const h = hs.len();
+            const lo = hs.lo;
             const sp = [3]Span{ .{ .lo = lo, .hi = lo + h }, .{ .lo = n + lo, .hi = n + lo + h }, .{ .lo = 2 * n + lo, .hi = 2 * n + lo + h } };
             try w.cutLinear(qkv, 3 * n, w.c.hidden, &sp, null);
             for ([_]Role{ .kda_b, .kda_f, .kda_g }) |r| try w.cutLin(i, r, true);
             try w.cutLin(i, .kda_o, false);
             try w.put(conv, 3 * h * w.c.conv * 4);
-            try w.put(try w.module(i, .kda_a_log), w.share(w.c.kda_heads).?.len() * 4);
-            try w.put(try w.module(i, .kda_dt_bias), w.share(n).?.len() * 4);
+            try w.put(try w.module(i, .kda_a_log), w.shareHeads(w.c.kda_heads, w.c.kda_heads).?.len() * 4);
+            try w.put(try w.module(i, .kda_dt_bias), w.shareHeads(n, w.c.kda_heads).?.len() * 4);
             try w.small(i, .kda_o_norm, 2);
         }
 
@@ -170,7 +179,7 @@ pub fn Walk(comptime Sink: type) type {
             const c = w.c;
             const ni: usize = c.moe_inter;
             const d: usize = c.hidden;
-            const cut = w.share(ni);
+            const cut: ?Span = if (w.world == 1) null else try cuts.moeShare(c, ni, i, w.rank, w.world);
             var eb: [192]u8 = undefined;
             if (try w.group(try names.moduleName(&eb, i, .expert_gate, 0)) == null) {
                 if (cut != null) return error.TpFormat;

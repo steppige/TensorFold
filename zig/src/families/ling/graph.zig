@@ -1,6 +1,7 @@
 //! Ling-3.1-flash's TP=1 layer graph on CUDA: the kernels it launches, the launches its blocks share, derived weights.
 const std = @import("std");
 const cuda = @import("cuda");
+const core = @import("core");
 const glm = @import("glm_cuda");
 const weights = @import("weights.zig");
 
@@ -171,6 +172,20 @@ pub const Ops = struct {
 pub const Absorb = struct { wk: u64, wv: u64 };
 
 /// What the graph derives from the loaded weights: absorbed kv_b, each layer's slot, the rope table, a zero bias.
+/// Ling-3.2-flash's trained window (config.json max_position_embeddings), YaRN's original_max_position_embeddings.
+pub const trained_window: usize = 262144;
+
+/// TF_LING_YARN=<factor> (e.g. 4): inclusionAI's rope_scaling {yarn, factor, original 262144, mscale 1,
+/// mscale_all_dim 0}: YaRN's interpolated inv_freq, cos and sin times 0.1 ln(factor) + 1, the softmax scale unchanged.
+pub fn yarnFactor() !?f64 {
+    const raw = std.c.getenv("TF_LING_YARN") orelse return null;
+    const text = std.mem.span(raw);
+    if (text.len == 0) return null;
+    const f = std.fmt.parseFloat(f64, text) catch return error.InvalidEnvironment;
+    if (!(f > 1) or f > 64) return null;
+    return f;
+}
+
 pub const Graph = struct {
     w: *const weights.Weights,
     store: weights.Store,
@@ -179,6 +194,7 @@ pub const Graph = struct {
     kda_layers: usize,
     mla_layers: usize,
     freq: u64, // fp32 [32]: the rope's inv_freq
+    rope_scale: f32 = 1, // YaRN's attention factor on cos and sin (1: the plain rope)
     zero_bias: u64, // fp32 [experts]: select's bias without moe_router_enable_expert_bias
     tp: ?*const cuda.tp_group.Group = null, // TP=2: the ranks' group, set by the engine (each block's one reduce)
 
@@ -197,8 +213,14 @@ pub const Graph = struct {
             },
         };
         if (c.rope_dim != ops.rope_width or c.rope_style != .gptj) return error.RopeNotBuilt;
-        const f = ops.ropeFreqs(c.rope_theta);
-        g.freq = try g.store.keep(std.mem.sliceAsBytes(&f), "ling.rope.inv_freq");
+        if (try yarnFactor()) |factor| { // the model card's YaRN: original 262144, mscale 1, mscale_all_dim 0
+            const y = core.rope_yarn.yarn(c.rope_theta, factor, trained_window);
+            g.freq = try g.store.keep(std.mem.sliceAsBytes(&y.freq), "ling.rope.inv_freq");
+            g.rope_scale = y.scale;
+        } else {
+            const f = ops.ropeFreqs(c.rope_theta);
+            g.freq = try g.store.keep(std.mem.sliceAsBytes(&f), "ling.rope.inv_freq");
+        }
         const zero = try gpa.alloc(u8, @as(usize, c.experts) * 4);
         defer gpa.free(zero);
         @memset(zero, 0);

@@ -43,6 +43,7 @@ pub const Lanes = struct {
         .verify = verifyFn,
         .keep = keepFn,
         .draft = draftFn,
+        .held = heldFn,
         .release = releaseFn,
     };
     const steps_vt: be.Backend.VTable = vt: {
@@ -53,7 +54,17 @@ pub const Lanes = struct {
 
     /// Round loop facts: exact windows of max_rows (copies), several streams' windows in one forward; no draft head.
     pub fn facts(self: *const Lanes) lanes.Model {
-        _ = self;
+        if (self.e.drafter) |t| return .{
+            .exact_width = max_rows,
+            .gpu_tokens = false,
+            .mtp = true,
+            .speculate = true,
+            .speculate_early = false,
+            .drafts = t.depth,
+            .hidden_rows = true,
+            .batch_rows = engine.shared_rows,
+            .max_streams = engine.max_shared,
+        };
         return .{
             .exact_width = max_rows,
             .gpu_tokens = false,
@@ -207,12 +218,16 @@ pub const Lanes = struct {
         if (w.parents != null) return error.TreesNotBuilt;
         const rows = w.rows();
         if (rows > max_rows) return error.WindowTooWide;
-        if (w.held > 0) return error.NoHeldDrafts;
         const pos = self.e.pos();
         for (w.positions, 0..) |p, r| if (p != pos + 1 + r) return error.PositionMismatch;
-        const drafts = w.tokens;
         ids[0] = w.pending;
-        @memcpy(ids[1..][0..drafts.len], drafts);
+        if (w.held > 0) { // the drafter's drafts for this stream (the bound sequence's), then any host drafts
+            const held = self.e.mtpHeld();
+            if (w.held > held.len) return error.NoHeldDrafts;
+            @memcpy(ids[1..][0..w.held], held[0..w.held]);
+        }
+        const drafts = w.tokens;
+        @memcpy(ids[1 + w.held ..][0..drafts.len], drafts);
         return ids[0..rows];
     }
 
@@ -258,11 +273,54 @@ pub const Lanes = struct {
         }
     }
 
-    /// No draft head is loaded (facts' mtp is false): the round loop never asks; refused by name if it does.
+    /// The MTP drafter (engine.mtpDraft): each stream's kept rows absorbed, `depth` drafts held for its next window.
+    /// Without it (facts' mtp is false) the round loop never asks; refused by name if it does.
     fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
-        _ = ptr;
-        _ = requests;
-        return error.NoDraftHead;
+        const self = of(ptr);
+        if (self.e.drafter == null) return error.NoDraftHead;
+        for (requests) |r| {
+            if (r.lanes != null) return error.TreesNotBuilt;
+            const l = self.lanes.getPtr(r.stream) orelse return error.UnknownStream;
+            const pending = l.pending_rows;
+            var follow: [max_rows]u32 = undefined;
+            var kept: usize = 1;
+            if (r.rows) |rows| {
+                kept = rows.len;
+                for (rows, 0..) |x, i| if (x != i) return error.TreesNotBuilt;
+                if (kept == 0 or kept > max_rows or r.follow.len < kept) return error.WindowTooWide;
+                @memcpy(follow[0..kept], r.follow[0..kept]);
+                _ = try self.bind(r.stream, kept); // the last verify's kept rows committed (keep finds nothing left)
+            } else if (pending) |rows| { // the whole window kept
+                if (r.follow.len < rows) return error.WindowTooWide;
+                kept = rows;
+                @memcpy(follow[0..kept], r.follow[0..kept]);
+                _ = try self.bind(r.stream, null);
+            } else if (r.follow.len > 0) {
+                try self.e.bind(l.slot);
+                follow[0] = r.follow[r.follow.len - 1];
+            } else {
+                try self.e.bind(l.slot);
+                const f = r.first orelse return error.NoFirstToken;
+                follow[0] = switch (f) {
+                    .value => |v| v,
+                    .handle => |h| try readFn(ptr, h),
+                };
+            }
+            const pos = self.e.pos(); // the kept rows end here: the pending token's position
+            if (r.position != pos + 1 or pos < kept) return error.PositionMismatch;
+            const first: usize = pos - kept;
+            _ = try self.e.mtpDraft(follow[0..kept], first, r.heldDepth(self.backend()));
+        }
+    }
+
+    /// The bound stream's held MTP drafts in window order (a grammar walks them).
+    fn heldFn(ptr: *anyopaque, s: *lanes.Stream, out: []u32) anyerror!void {
+        const self = of(ptr);
+        const l = self.lanes.getPtr(s) orelse return error.UnknownStream;
+        try self.e.bind(l.slot);
+        const held = self.e.mtpHeld();
+        if (out.len > held.len) return error.NoHeldDrafts;
+        @memcpy(out, held[0..out.len]);
     }
 
     /// The stream left the rounds: its sequence freed (slot 0 stays for the next stream).
