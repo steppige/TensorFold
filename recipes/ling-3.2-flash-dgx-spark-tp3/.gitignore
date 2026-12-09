@@ -1,0 +1,7 @@
+# Local state of the recipe: downloaded tools, build output, logs, your settings.
+/tools/
+/lib/
+/cache/
+/out/
+/logs/
+/settings.env
