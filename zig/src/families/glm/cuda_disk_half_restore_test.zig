@@ -21,12 +21,24 @@ const Fake = struct {
     share_pages: bool = false,
     snaps: std.AutoHashMapUnmanaged(u64, types.Snap) = .empty,
     snap_pages: ?snaps.pages.Pool = null,
+    slot: u32 = 0,
+    seqs: std.ArrayList(?*types.Seq) = .empty,
+    share: struct { world: usize = 1, rank: usize = 0 } = .{},
+    snap_store: ?*@import("engine_api").prompt_cache.Store = null,
+    announce: u64 = 0,
+    dropped: std.ArrayList(u32) = .empty,
+
+    pub fn shared(_: *Fake, _: f64) !f64 {
+        return error.UnexpectedRankExchange;
+    }
 
     fn deinit(e: *Fake) void {
         var it = e.snaps.valueIterator();
         while (it.next()) |s| snaps.free(e, s);
         e.snaps.deinit(e.gpa);
         e.snap_pages.?.deinit();
+        e.dropped.deinit(e.gpa);
+        e.seqs.deinit(e.gpa);
         e.cur.st.deinit();
     }
 };
