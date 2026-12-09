@@ -272,10 +272,7 @@ pub const Forward = struct {
     }
     /// This rank's DSA output-column transport, absent on an unsupported local exchange.
     pub fn dsaColumns(f: *const Forward, r: Rank) ?dsa_block.Columns {
-        return switch (f.exchange) {
-            .local => null,
-            .nccl => |x| .{ .lib = x.lib, .comm = x.comm, .collective = x.collective, .rank = r.w.share.rank, .world = r.w.share.world },
-        };
+        return dsa_block.columnsFor(f.exchange, r.w.share.rank, r.w.share.world);
     }
 
     /// forward._ffn: the dense MLP or MoE block on b.normed into this rank's slot.
